@@ -1,0 +1,293 @@
+# # First, ensure necessary libraries are installed
+!pip install scikit-survival lifelines scikit-learn pandas
+numpy xgboost matplotlib seaborn -q
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score, accuracy_score,
+confusion_matrix
+from sklearn.cross_decomposition import CCA # <-- Added import
+for CCA
+from sksurv.ensemble import RandomSurvivalForest
+from sksurv.util import Surv
+from lifelines import CoxPHFitter
+from xgboost import XGBClassifier
+import warnings
+
+# Suppress warnings for cleaner output
+warnings.filterwarnings('ignore', category=UserWarning,
+module='xgboost')
+warnings.filterwarnings('ignore', category=FutureWarning)
+
+
+# ---------------------------------
+# 1. DATA LOADING AND PREPARATION
+# ---------------------------------
+try:
+    df = pd.read_csv("smote7k.csv")
+except FileNotFoundError:
+    print("Error: 'smote7k.csv' not found. Please ensure the
+dataset is in the correct directory.")
+    exit()
+
+# --- Sanitize column names ---
+df.columns = df.columns.str.replace('[^A-Za-z0_9_]+', '_',
+regex=True)
+
+
+#
+===============================================================
+ ===============
+# --- CCA INTEGRATION START ---
+# Here, we generate new features using Canonical Correlation
+Analysis
+# before feeding them into the models.
+#
+===============================================================
+ ===============
+print("\n--- Running Canonical Correlation Analysis (CCA) to
+create new features ---")
+
+# 1. Define the two sets of variables (X and Y) for CCA
+x_cols = [
+    'Age', 'DailyRate', 'DistanceFromHome', 'Education',
+'EnvironmentSatisfaction',
+    'HourlyRate', 'JobInvolvement', 'JobLevel',
+'JobSatisfaction',
+    'MonthlyIncome', 'MonthlyRate', 'NumCompaniesWorked',
+'PercentSalaryHike',
+    'PerformanceRating', 'RelationshipSatisfaction',
+'StockOptionLevel',
+    'TrainingTimesLastYear',
+'WorkLifeBalance','JobRole_Sales_Representative',
+    'MaritalStatus_Married', 'MaritalStatus_Single',
+'OverTime_Yes'
+]
+
+y_cols = [
+    'TotalWorkingYears', 'YearsAtCompany',
+'YearsInCurrentRole',
+    'YearsSinceLastPromotion',
+'YearsWithCurrManager','BusinessTravel_Travel_Frequently',
+    'BusinessTravel_Travel_Rarely',
+'Department_Research___Development',
+    'Department_Sales', 'EducationField_Life_Sciences',
+'EducationField_Marketing',
+    'EducationField_Medical', 'EducationField_Other',
+'EducationField_Technical_Degree',
+    'Gender_Male', 'JobRole_Human_Resources',
+'JobRole_Laboratory_Technician',
+    'JobRole_Manager', 'JobRole_Manufacturing_Director',
+'JobRole_Research_Director',
+    'JobRole_Research_Scientist', 'JobRole_Sales_Executive'
+]
+
+# 2. Filter columns to ensure they exist in the DataFrame after
+cleaning names
+x_cols = [col for col in x_cols if col in df.columns]
+y_cols = [col for col in y_cols if col in df.columns]
+
+X_cca_original = df[x_cols]
+Y_cca_original = df[y_cols]
+
+# 3. Initialize and run the CCA model
+# We determine the number of components based on the smaller of
+the two sets
+n_cca_components = min(X_cca_original.shape[1],
+Y_cca_original.shape[1])
+cca = CCA(n_components=n_cca_components)
+X_c, Y_c = cca.fit_transform(X_cca_original, Y_cca_original)
+
+# 4. Create a new DataFrame with our powerful CCA-generatāed
+features
+cca_features_df = pd.DataFrame(X_c,
+columns=[f'CCA_Variate_{i+1}' for i in
+range(n_cca_components)])
+print(f"CCA generated {cca_features_df.shape[1]} new
+features.")
+#
+===============================================================
+ ===============
+# --- CCA INTEGRATION END ---
+#
+===============================================================
+ ===============
+
+
+# --- Continue with data preparation ---
+# Scale YearsAtCompany back to realistic years
+df['YearsAtCompany'] = df['YearsAtCompany'] * 40
+
+# --- MODIFICATION: Use CCA features as our new X ---
+# The original 'X' is replaced with the DataFrame from our CCA
+step
+X = cca_features_df
+# ---------------------------------------------------
+
+# The rest of the variables are derived from the original 'df'
+as before
+T = df['YearsAtCompany'].values
+E = df['Attrition'].astype(bool).values
+y_class_target = ((T <= 2) & (E == True)).astype(int) # Target
+for meta-learner
+
+print(f"\nDataset shape: {df.shape}")
+print(f"Feature matrix X (from CCA) shape: {X.shape}") # This
+will now show the CCA features shape
+print(f"Target class distribution (Churn <= 2
+years):\n{pd.Series(y_class_target).value_counts(normalize=True
+ )}\n")
+
+
+# ---------------------------------
+# 2. 10-FOLD CROSS-VALIDATION SETUP
+# (No changes needed here, it will now use the CCA features
+automatically)
+# ---------------------------------
+n_splits = 10
+skf = StratifiedKFold(n_splits=n_splits, shuffle=True,
+random_state=42)
+
+# Lists to store metrics
+test_auc_scores = []
+test_accuracy_scores = []
+correctly_classified_counts = []
+incorrectly_classified_counts = []
+
+print(f"--- Starting {n_splits}-Fold Cross-Validation with CCA
+Features ---")
+
+# Loop through each fold
+for fold, (train_index, test_index) in enumerate(skf.split(X,
+y_class_target)):
+    print(f"Processing Fold {fold+1}/{n_splits}...")
+
+    # Split data
+    X_train, X_test = X.iloc[train_index], X.iloc[test_index]
+    T_train, T_test = T[train_index], T[test_index]
+    E_train, E_test = E[train_index], E[test_index]
+    y_train_class, y_test_class = y_class_target[train_index],
+y_class_target[test_index]
+
+    # Model 1: Random Survival Forest (RSF)
+    rsf = RandomSurvivalForest(n_estimators=200,
+min_samples_split=10, min_samples_leaf=15, random_state=42,
+n_jobs=-1)
+    rsf.fit(X_train, Surv.from_arrays(E_train, T_train))
+    rsf_risk_train = rsf.predict(X_train)
+    rsf_risk_test = rsf.predict(X_test)
+
+    # Model 2: Cox Proportional Hazards (CoxPH)
+    cph_train_df = X_train.copy()
+    cph_train_df['T'] = T_train
+    cph_train_df['E'] = E_train
+    # The formula automatically adapts to the new 'CCA_Variate'
+column names
+    cph = CoxPHFitter()
+    features_for_cph = cph_train_df.drop(['T', 'E'], axis=1,
+errors='ignore')
+    cph.fit(cph_train_df, duration_col='T', event_col='E',
+formula=" + ".join(features_for_cph.columns))
+    train_cols = features_for_cph.columns
+    deep_risk_train =
+cph.predict_partial_hazard(X_train[train_cols]).values.flatten(
+ )
+    deep_risk_test =
+cph.predict_partial_hazard(X_test[train_cols]).values.flatten()
+
+    # Model 3: Meta-Learner (XGBoost)
+    meta_train = np.vstack([deep_risk_train, rsf_risk_train]).T
+    meta_test = np.vstack([deep_risk_test, rsf_risk_test]).T
+    xgb = XGBClassifier(n_estimators=200, learning_rate=0.05,
+max_depth=3, use_label_encoder=False, eval_metric='logloss',
+random_state=42)
+    xgb.fit(meta_train, y_train_class)
+
+    # Evaluate meta-learner
+    meta_probs = xgb.predict_proba(meta_test)[:, 1]
+    meta_preds = (meta_probs > 0.5).astype(int)
+
+    # Store performance metrics
+    test_auc_scores.append(roc_auc_score(y_test_class,
+meta_probs))
+    test_accuracy_scores.append(accuracy_score(y_test_class,
+meta_preds))
+    cm = confusion_matrix(y_test_class, meta_preds)
+    correctly_classified_counts.append(np.trace(cm))
+    incorrectly_classified_counts.append(len(y_test_class) -
+np.trace(cm))
+
+# ---------------------------------
+# 3. AGGREGATE AND DISPLAY RESULTS
+# (No changes needed here)
+# ---------------------------------
+print("\n\n--- FINAL MODEL EVALUATION SUMMARY (with CCA
+Features) ---")
+avg_accuracy = np.mean(test_accuracy_scores) * 100
+avg_correct = np.mean(correctly_classified_counts)
+avg_incorrect = np.mean(incorrectly_classified_counts)
+total_samples_per_fold = len(test_index)
+
+summary_data = {
+    'Metric': [
+        'Correctly classified',
+        'Incorrectly classified',
+        'Accuracy using cross-validation (%)'
+    ],
+    'Value': [
+        f'{avg_correct:.0f} (avg per fold)',
+        f'{avg_incorrect:.0f} (avg per fold)',
+        f'{avg_accuracy:.1f}%'
+    ]
+}
+summary_df = pd.DataFrame(summary_data)
+print(f"Model: Meta-Learner (CCA + RSF + CoxPH + XGBoost)")
+print(f"Number of Data Points per Fold (Test Set):
+{total_samples_per_fold}")
+print("-" * 50)
+print(summary_df.to_string(index=False, header=False))
+print("-" * 50)
+
+
+# -----------------------------------------------------------------
+# 4. FINAL PREDICTION OF CHURN TIMES FOR ALL EMPLOYEES
+# (No changes needed here, it will now use the CCA features
+automatically)
+# -----------------------------------------------------------------
+print("\n--- Predicting Churn Time for All Employees (using CCA
+features) ---")
+
+# Train final RSF model on the entire dataset with CCA features
+final_rsf = RandomSurvivalForest(n_estimators=200,
+min_samples_split=10, min_samples_leaf=15, random_state=42,
+n_jobs=-1)
+final_rsf.fit(X, Surv.from_arrays(E, T))
+
+# Predict survival functions
+pred_surv_funcs = final_rsf.predict_survival_function(X)
+
+# Calculate expected churn time
+predicted_times = [np.trapz(surv_func.y, surv_func.x) for
+surv_func in pred_surv_funcs]
+predicted_times = np.array(predicted_times)
+
+# Display predictions
+predictions_df = pd.DataFrame({'EmployeeID': X.index,
+'PredictedChurnTime_Years': predicted_times})
+print("\nPredicted churn times for the first 20 employees:")
+for index, row in predictions_df.head(20).iterrows():
+    print(f"Employee {int(row['EmployeeID'])} is likely to
+churn in approx. {row['PredictedChurnTime_Years']:.2f} years.")
+
+# Plot distribution
+plt.figure(figsize=(10, 6))
+plt.hist(predicted_times, bins=30, color='skyblue',
+edgecolor='black')
+plt.title("Distribution of Predicted Employee Churn Times
+(using CCA model)")
+plt.xlabel("Predicted Years at Company Until Churn")
+plt.ylabel("Number of Employees")
+plt.grid(axis='y', alpha=0.75)
+plt.show()
